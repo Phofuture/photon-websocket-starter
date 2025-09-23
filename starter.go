@@ -1,8 +1,8 @@
 package websocketStarter
 
 import (
-	"github.com/dennesshen/photon-core-starter/core"
-	"github.com/dennesshen/photon-websocket-starter/websocket"
+	"github.com/Phofuture/photon-core-starter/core"
+	"github.com/Phofuture/photon-websocket-starter/websocket"
 )
 
 func init() {

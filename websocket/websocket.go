@@ -5,13 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"github.com/dennesshen/photon-core-starter/bean"
-	"github.com/dennesshen/photon-core-starter/log"
-	"github.com/dennesshen/photon-core-starter/utils/counter"
-	"github.com/dennesshen/photon-core-starter/utils/future"
 	"reflect"
 	"sync"
 	"time"
+
+	"github.com/Phofuture/photon-core-starter/bean"
+	"github.com/Phofuture/photon-core-starter/log"
+	"github.com/Phofuture/photon-core-starter/utils/future"
 
 	"github.com/google/uuid"
 
@@ -100,24 +100,20 @@ func generateId(c *websocket.Conn) string {
 	return hex.EncodeToString(sum256[:])
 }
 
-func startPingPong(wsConn *WSConn) *counter.Counter {
+func startPingPong(wsConn *WSConn) *time.Ticker {
 	duration := config.Websocket.PingIntervalSecond
 	if duration == 0 {
 		duration = 30
 	}
-	ticker := counter.NewCounter(time.Second * time.Duration(duration))
+	ticker := time.NewTicker(time.Second * time.Duration(duration))
 	future.RunAsync(func() error {
-		for {
-			select {
-			case <-ticker.Touch():
-				err := wsConn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(3*time.Second))
-				if err != nil {
-					return err
-				}
-			case <-ticker.IsStop():
-				return nil
+		for range ticker.C {
+			err := wsConn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(3*time.Second))
+			if err != nil {
+				return err
 			}
 		}
+		return nil
 	})
 	return ticker
 }

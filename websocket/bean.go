@@ -2,11 +2,12 @@ package websocket
 
 import (
 	"context"
-	"github.com/gofiber/fiber/v2"
 	"reflect"
 	"time"
 
-	"github.com/dennesshen/photon-core-starter/log"
+	"github.com/gofiber/fiber/v2"
+
+	"github.com/Phofuture/photon-core-starter/log"
 	"github.com/gofiber/contrib/websocket"
 )
 

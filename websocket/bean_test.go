@@ -25,7 +25,7 @@ func newTestConn(t *testing.T) (w *WSConn, cleanup func()) {
 	done := make(chan struct{})
 
 	app.Get("/ws", contribws.New(func(c *contribws.Conn) {
-		connCh <- &WSConn{conn: c, ctx: context.Background(), id: "test"}
+		connCh <- newWSConn(c, context.Background(), "test", nil)
 		<-done // 保持 handler 存活，測試結束前不要關閉底層 conn
 	}))
 

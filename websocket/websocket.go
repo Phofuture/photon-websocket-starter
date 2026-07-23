@@ -70,10 +70,14 @@ func getEndpointHandler(endpointAndHandlers EndpointAndHandlers) fiber.Handler {
 	return websocket.New(func(c *websocket.Conn) {
 
 		instance := shallowCopy(endpointAndHandlers.endpoint)
-		c.SetCloseHandler(instance.OnClose)
+		conn := newWSConn(c, context.Background(), generateId(c), instance)
+		// close frame（優雅斷線）走 fireOnClose，與其他關閉路徑共用同一個 sync.Once，
+		// 避免 OnClose 被重複觸發。
+		c.SetCloseHandler(func(code int, text string) error {
+			return conn.fireOnClose(code, text)
+		})
 		c.SetPingHandler(instance.OnPing)
 		c.SetPongHandler(instance.OnPong)
-		conn := &WSConn{conn: c, ctx: context.Background(), id: generateId(c), instance: instance}
 
 		wsConnections.Store(conn.Id(), conn)
 		defer wsConnections.Delete(conn.Id())
@@ -82,8 +86,8 @@ func getEndpointHandler(endpointAndHandlers EndpointAndHandlers) fiber.Handler {
 			return
 		}
 
-		counter := startPingPong(conn)
-		defer counter.Stop()
+		// ping goroutine 的生命週期綁在 conn.done 上，由 close() 統一收掉，不需另外 Stop。
+		startPingPong(conn)
 
 		conn.startListen()
 
@@ -100,22 +104,27 @@ func generateId(c *websocket.Conn) string {
 	return hex.EncodeToString(sum256[:])
 }
 
-func startPingPong(wsConn *WSConn) *time.Ticker {
+func startPingPong(wsConn *WSConn) {
 	duration := config.Websocket.PingIntervalSecond
 	if duration == 0 {
 		duration = 30
 	}
 	ticker := time.NewTicker(time.Second * time.Duration(duration))
 	future.RunAsync(func() error {
-		for range ticker.C {
-			err := wsConn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(3*time.Second))
-			if err != nil {
-				return err
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				err := wsConn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(3*time.Second))
+				if err != nil {
+					return err
+				}
+			case <-wsConn.done:
+				// 連線關閉，goroutine 正常退出，避免 goroutine 洩漏。
+				return nil
 			}
 		}
-		return nil
 	})
-	return ticker
 }
 
 func shallowCopy[T any](t T) T {

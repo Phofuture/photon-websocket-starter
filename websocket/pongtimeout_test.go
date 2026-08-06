@@ -21,6 +21,40 @@ func withPongTimeout(t *testing.T, pongTimeoutSecond, pingIntervalSecond int64) 
 	})
 }
 
+// TestValidateHeartbeatConfig 驗證啟動時的設定檢查：pong 逾時門檻不大於 ping 間隔
+// 是會砍掉所有健康連線的設定錯誤，必須在啟動時就 panic 攔下，不能帶病上線。
+func TestValidateHeartbeatConfig(t *testing.T) {
+	cases := []struct {
+		name         string
+		pongTimeout  int64
+		pingInterval int64
+		wantPanic    bool
+	}{
+		{"停用時不檢查，即使數值不合理", 0, 30, false},
+		{"pong 門檻小於 ping 間隔", 10, 30, true},
+		{"pong 門檻等於 ping 間隔", 30, 30, true},
+		{"pong 門檻大於 ping 間隔", 75, 30, false},
+		{"ping 未設定時以預設 30 比較——不合格", 20, 0, true},
+		{"ping 未設定時以預設 30 比較——合格", 75, 0, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withPongTimeout(t, tc.pongTimeout, tc.pingInterval)
+
+			defer func() {
+				switch r := recover(); {
+				case r == nil && tc.wantPanic:
+					t.Fatal("預期 panic，實際正常返回")
+				case r != nil && !tc.wantPanic:
+					t.Fatalf("不該 panic，實際 panic: %v", r)
+				}
+			}()
+			validateHeartbeatConfig()
+		})
+	}
+}
+
 // TestPongTimeout_ClosesSilentConnection 驗證啟用後，完全靜默的對端會在逾時內被斷開，
 // 且 OnClose 帶著可辨識的 reason。
 func TestPongTimeout_ClosesSilentConnection(t *testing.T) {

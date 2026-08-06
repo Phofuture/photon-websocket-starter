@@ -53,7 +53,7 @@ func Shutdown(ctx context.Context) error {
 }
 
 func Start(ctx context.Context) error {
-	warnOnSuspectHeartbeatConfig(ctx)
+	validateHeartbeatConfig()
 
 	path := config.Websocket.BasePath
 	if config.Websocket.ContextPath != "" {
@@ -141,10 +141,15 @@ func generateId(c *websocket.Conn) string {
 	return hex.EncodeToString(sum256[:])
 }
 
-// warnOnSuspectHeartbeatConfig 在 pong 逾時門檻不大於 ping 間隔時提出警告。
-// 這種組合會在對端還來不及回 pong 之前就判定斷線，把健康連線砍掉——
-// 是設定錯誤，不是功能。這裡只警告不修正，避免悄悄改掉使用者寫下的值。
-func warnOnSuspectHeartbeatConfig(ctx context.Context) {
+// validateHeartbeatConfig 在 pong 逾時門檻不大於 ping 間隔時直接 panic。
+//
+// 這種組合會在對端來得及回 pong 之前就判定為靜默，把健康連線全數砍掉。它是設定
+// 錯誤而非執行期故障，而且症狀是「服務看起來正常，但所有連線持續被斷開」——
+// 上線後極難追查。與其讓它帶病啟動，不如在這裡就攔下來；這也與本 package 既有的
+// 慣例一致（RegisterSocketEndpoint 對重複路徑與非指標同樣是 panic）。
+//
+// 這裡只驗證不修正，避免悄悄改掉使用者寫下的值。
+func validateHeartbeatConfig() {
 	pongTimeout := config.Websocket.PongTimeoutSecond
 	if pongTimeout <= 0 {
 		return // 停用，沒什麼好檢查的
@@ -154,11 +159,11 @@ func warnOnSuspectHeartbeatConfig(ctx context.Context) {
 		pingInterval = defaultPingIntervalSecond
 	}
 	if pongTimeout <= pingInterval {
-		log.Logger().Warn(ctx,
-			"websocket pong-timeout-second should be larger than ping-interval-second, "+
-				"otherwise healthy connections will be dropped before the peer can reply",
-			"pong-timeout-second", pongTimeout,
-			"ping-interval-second", pingInterval)
+		panic(fmt.Sprintf(
+			"websocket: pong-timeout-second (%d) must be larger than ping-interval-second (%d), "+
+				"otherwise healthy connections are dropped before the peer can reply; "+
+				"suggested value is %d",
+			pongTimeout, pingInterval, pingInterval*2+15))
 	}
 }
 

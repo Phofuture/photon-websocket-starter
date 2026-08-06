@@ -161,4 +161,47 @@ func broadcast(payload any) {
 go test -race ./...
 ```
 
-`websocket/bean_test.go` 包含併發寫入 / 關閉的 race 測試，驗證同一連線多 goroutine 同時寫入不會 panic 或觸發 data race。
+請一律加上 `-race`：本套件的測試有相當比例是靠 race detector 才有意義的。測試會起真實的 fiber server 與 client（底層 `*websocket.Conn` 是 concrete struct 無法 mock，併發寫入的 panic 也只在真正的寫入路徑上才會觸發）。
+
+| 檔案 | 涵蓋範圍 |
+|---|---|
+| `websocket/bean_test.go` | 併發寫入 / 關閉的 race 測試 |
+| `websocket/leak_test.go` | `OnClose` 只觸發一次、ping goroutine 會退出 |
+| `websocket/close_test.go` | 關閉時讀取迴圈確實會結束（對端消失與健康閒置兩種情境） |
+| `websocket/heartbeat_test.go` | ping 失敗會拆連線、自動回 pong |
+| `websocket/pongtimeout_test.go` | 靜默偵測、各種續期來源、設定檢查 |
+
+## 版本紀錄
+
+### 未發布（預計 v1.0.8）
+
+**新增**
+
+- **`pong-timeout-second`：靜默偵測**（預設 `0` 停用，停用時行為與 v1.0.7 完全相同）。超過設定秒數沒有從對端收到任何東西即斷線，`OnClose` 會收到 message `"pong timeout"`。pong、真實訊息、對端主動送來的 ping 都算存活證明。計時只涵蓋等待對端的時間，`OnMessage` / `OnPong` / `OnPing` 的執行時間不會被算進去。
+
+**修正 — 心跳**
+
+- **ping 寫入失敗時會拆掉連線。** 此前只結束心跳 goroutine，留下一條寫入通道已永久損壞、卻仍開著並佔用連線表的殭屍連線，而且從此不再有任何流量能讓 kernel 判定 socket 死亡。
+- **恢復自動回 pong。** 自訂 ping handler 覆蓋掉了底層預設的自動回應行為，導致對端永遠收不到 pong，對端側的心跳判定跟著失效。
+- **心跳 goroutine 的錯誤改為記錄。** 此前錯誤進入無人讀取的 channel，無聲消失。
+- **`ping-interval-second` 為負值時不再 panic**（`time.NewTicker` 不接受非正值，且該 panic 正好也落進上述那個無人讀取的 channel）。
+
+**修正 — 連線清理**
+
+- **`close()` 會強制解開阻塞中的 `ReadMessage`。** 底層是 fasthttp hijack 連線，其 `Close()` 在預設設定下不會真的關閉 socket，因此 `Interrupt` 與 `Shutdown` 過去都無法讓讀取迴圈結束 —— 每條連線洩漏一個 goroutine 與一筆連線表紀錄。`OnClose` 仍會正常觸發（上層的 unregister 不受影響），但健康的閒置連線永遠不會被回收。
+
+**破壞性變更**
+
+- **`pong-timeout-second` 設為不大於 `ping-interval-second` 的值時，啟動會 panic。** 該組合會在對端來得及回應之前就判定斷線，砍光所有健康連線。僅影響主動啟用此功能且填入不可用數值的部署；維持預設 `0` 者不受影響。
+
+### v1.0.7 — 2026-07-23
+
+- 修正非優雅斷線（TCP reset、關分頁等）時 `OnClose` 不觸發與 ping goroutine 洩漏的問題。新增 `done` 通道與 `sync.Once`，確保任何關閉路徑都會觸發且只觸發一次 `OnClose`，心跳 goroutine 也必定退出。（[#2](https://github.com/Phofuture/photon-websocket-starter/pull/2)）
+
+### v1.0.6 — 2026-07-23
+
+- 修正併發寫入 panic：`WSConn` 內部改以 mutex 序列化所有寫入。底層 `fasthttp/websocket` 非 goroutine-safe，多個 goroutine 同時寫同一連線會觸發 `concurrent write to websocket connection`。（[#1](https://github.com/Phofuture/photon-websocket-starter/pull/1)）
+
+### v1.0.5 — 2025-09-23
+
+- 更新 module 路徑與相依套件。

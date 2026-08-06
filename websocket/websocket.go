@@ -53,6 +53,8 @@ func Shutdown(ctx context.Context) error {
 }
 
 func Start(ctx context.Context) error {
+	warnOnSuspectHeartbeatConfig(ctx)
+
 	path := config.Websocket.BasePath
 	if config.Websocket.ContextPath != "" {
 		path = path + config.Websocket.ContextPath
@@ -119,7 +121,14 @@ func configureConnHandlers(c *websocket.Conn, conn *WSConn, instance SocketEndpo
 		return instance.OnPing(appData)
 	})
 
-	c.SetPongHandler(instance.OnPong)
+	// 收到 pong 是對端仍在的證明，續期 read deadline。
+	c.SetPongHandler(func(appData string) error {
+		conn.renewReadDeadline()
+		return instance.OnPong(appData)
+	})
+
+	// 啟用 pong-timeout-second 時，先設下初始 deadline；停用時是 no-op。
+	conn.renewReadDeadline()
 }
 
 func generateId(c *websocket.Conn) string {
@@ -132,10 +141,31 @@ func generateId(c *websocket.Conn) string {
 	return hex.EncodeToString(sum256[:])
 }
 
+// warnOnSuspectHeartbeatConfig 在 pong 逾時門檻不大於 ping 間隔時提出警告。
+// 這種組合會在對端還來不及回 pong 之前就判定斷線，把健康連線砍掉——
+// 是設定錯誤，不是功能。這裡只警告不修正，避免悄悄改掉使用者寫下的值。
+func warnOnSuspectHeartbeatConfig(ctx context.Context) {
+	pongTimeout := config.Websocket.PongTimeoutSecond
+	if pongTimeout <= 0 {
+		return // 停用，沒什麼好檢查的
+	}
+	pingInterval := config.Websocket.PingIntervalSecond
+	if pingInterval <= 0 {
+		pingInterval = defaultPingIntervalSecond
+	}
+	if pongTimeout <= pingInterval {
+		log.Logger().Warn(ctx,
+			"websocket pong-timeout-second should be larger than ping-interval-second, "+
+				"otherwise healthy connections will be dropped before the peer can reply",
+			"pong-timeout-second", pongTimeout,
+			"ping-interval-second", pingInterval)
+	}
+}
+
 func startPingPong(wsConn *WSConn) {
 	duration := config.Websocket.PingIntervalSecond
 	if duration <= 0 {
-		duration = 30
+		duration = defaultPingIntervalSecond
 	}
 	ticker := time.NewTicker(time.Second * time.Duration(duration))
 	future.RunAsync(func() error {

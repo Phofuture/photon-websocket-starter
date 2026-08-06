@@ -1,0 +1,129 @@
+package websocket
+
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+
+	fws "github.com/fasthttp/websocket"
+)
+
+// withPongTimeout 設定心跳相關的 config 並回傳還原函式。
+//
+// config 是 package-level 全域變數，這個 package 的測試因此不能 t.Parallel()。
+func withPongTimeout(t *testing.T, pongTimeoutSecond, pingIntervalSecond int64) {
+	t.Helper()
+	config.Websocket.PongTimeoutSecond = pongTimeoutSecond
+	config.Websocket.PingIntervalSecond = pingIntervalSecond
+	t.Cleanup(func() {
+		config.Websocket.PongTimeoutSecond = 0
+		config.Websocket.PingIntervalSecond = 0
+	})
+}
+
+// TestPongTimeout_ClosesSilentConnection 驗證啟用後，完全靜默的對端會在逾時內被斷開，
+// 且 OnClose 帶著可辨識的 reason。
+func TestPongTimeout_ClosesSilentConnection(t *testing.T) {
+	withPongTimeout(t, 1, 0)
+
+	stub := &stubEndpoint{}
+	_, _, listenReturned, cleanup := newListeningTestConn(t, stub)
+	defer cleanup()
+
+	// client 建立連線後不送任何東西，也沒有 ping goroutine 在跑。
+	select {
+	case <-listenReturned:
+	case <-time.After(4 * time.Second):
+		t.Fatal("靜默超過 pong-timeout-second 後連線仍未被斷開")
+	}
+
+	if got := atomic.LoadInt32(&stub.onCloseCount); got != 1 {
+		t.Fatalf("OnClose 被呼叫 %d 次，預期 1 次", got)
+	}
+	if got := stub.lastCloseMessage(); got != pongTimeoutCloseReason {
+		t.Fatalf("OnClose message = %q，預期 %q（應可與一般斷線區分）", got, pongTimeoutCloseReason)
+	}
+}
+
+// TestPongTimeout_DisabledByDefault 驗證預設 0 時完全不啟用 read deadline，
+// 靜默連線不會被砍。這條保證現有部署升級後零風險。
+func TestPongTimeout_DisabledByDefault(t *testing.T) {
+	withPongTimeout(t, 0, 0)
+
+	stub := &stubEndpoint{}
+	_, _, listenReturned, cleanup := newListeningTestConn(t, stub)
+	defer cleanup()
+
+	select {
+	case <-listenReturned:
+		t.Fatal("pong-timeout-second 為 0 時不該有任何逾時斷線")
+	case <-time.After(1500 * time.Millisecond):
+	}
+
+	if got := atomic.LoadInt32(&stub.onCloseCount); got != 0 {
+		t.Fatalf("OnClose 不該被觸發，實際 %d 次", got)
+	}
+}
+
+// TestPongTimeout_RealMessageRenews 驗證真實訊息也算存活證明——
+// client 持續送訊息但從不回 pong，連線仍應存活。
+func TestPongTimeout_RealMessageRenews(t *testing.T) {
+	withPongTimeout(t, 1, 0)
+
+	stub := &stubEndpoint{}
+	_, client, listenReturned, cleanup := newListeningTestConn(t, stub)
+	defer cleanup()
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if err := client.WriteMessage(fws.TextMessage, []byte("alive")); err != nil {
+					return
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-listenReturned:
+		t.Fatal("持續有真實訊息進來時不該被判定為靜默逾時")
+	case <-time.After(2500 * time.Millisecond): // 逾時門檻的 2.5 倍
+	}
+}
+
+// TestPongTimeout_PongRenews 驗證 pong 會續期：server 每秒 ping，client 讀取
+// 因而自動回 pong，連線應存活超過逾時門檻。
+func TestPongTimeout_PongRenews(t *testing.T) {
+	withPongTimeout(t, 2, 1)
+
+	stub := &stubEndpoint{}
+	w, client, listenReturned, cleanup := newListeningTestConn(t, stub)
+	defer cleanup()
+
+	// client 必須持續讀取，底層才會自動回 pong。
+	go func() {
+		for {
+			if _, _, err := client.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	startPingPong(w)
+
+	select {
+	case <-listenReturned:
+		t.Fatal("client 有回 pong 卻仍被判定為靜默逾時")
+	case <-time.After(3500 * time.Millisecond): // 逾時門檻的 1.75 倍
+	}
+
+	if got := atomic.LoadInt32(&stub.onPongCount); got == 0 {
+		t.Fatal("測試前提不成立：整段期間都沒收到 pong")
+	}
+}

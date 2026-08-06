@@ -2,6 +2,8 @@ package websocket
 
 import (
 	"context"
+	"errors"
+	"net"
 	"reflect"
 	"sync"
 	"time"
@@ -25,18 +27,41 @@ type WSConn struct {
 	done chan struct{}
 	// closeOnce 保證 instance.OnClose 對每條連線至多觸發一次。
 	closeOnce sync.Once
+	// readTimeout 是「多久沒收到任何東西就視為斷線」的門檻，來自
+	// pong-timeout-second。0 代表停用，此時完全不設 read deadline。
+	readTimeout time.Duration
 }
 
 // newWSConn 是 WSConn 的唯一 constructor，負責初始化 done 這類「必須非 nil」的欄位。
 // 請勿用 struct literal 直接組 WSConn，否則 done 為 nil 會在 close() 時 panic。
 func newWSConn(conn *websocket.Conn, ctx context.Context, id string, instance SocketEndpoint) *WSConn {
 	return &WSConn{
-		instance: instance,
-		conn:     conn,
-		ctx:      ctx,
-		id:       id,
-		done:     make(chan struct{}),
+		instance:    instance,
+		conn:        conn,
+		ctx:         ctx,
+		id:          id,
+		done:        make(chan struct{}),
+		readTimeout: time.Duration(config.Websocket.PongTimeoutSecond) * time.Second,
 	}
+}
+
+// renewReadDeadline 把 read deadline 往後推一個 readTimeout。停用時是 no-op。
+//
+// 收到 pong 或任何真實訊息都算存活證明，兩者都會呼叫這裡；靜默超過 readTimeout
+// 時 ReadMessage 會以 timeout 返回，startListen 隨即收掉連線。
+//
+// 借用 writeMu 是因為它同時保護 isClosed——close() 會刻意設下一個已過期的
+// deadline 來解開阻塞中的讀取，這裡絕不能把它覆蓋掉，否則讀取會重新陷入阻塞。
+func (w *WSConn) renewReadDeadline() {
+	if w.readTimeout <= 0 {
+		return
+	}
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.isClosed {
+		return
+	}
+	_ = w.conn.SetReadDeadline(time.Now().Add(w.readTimeout))
 }
 
 // fireOnClose 保證 instance.OnClose 至多被呼叫一次，不論觸發源是 close frame、
@@ -75,10 +100,25 @@ func (w *WSConn) startListen() {
 	for {
 		_, msg, err := w.conn.ReadMessage()
 		if err != nil {
+			// 啟用 pong-timeout-second 時，靜默逾時會以 net.Error timeout 的形式
+			// 出現在這裡。標上專屬的 close reason，讓上層分得出「對端沒回應」與
+			// 一般斷線。closeOnce 讓先觸發者算數，所以這裡搶在 close() 的
+			// fallback 之前，reason 就會留下來。
+			//
+			// 排除已關閉的情況：close() 自己也會設一個過期的 read deadline 來解開
+			// 阻塞中的讀取，那同樣是 timeout，但不是對端沒回應。isClosed 在 close()
+			// 內先於 deadline 設定，所以這條路徑醒來時必定已看得到 isClosed。
+			var netErr net.Error
+			if w.readTimeout > 0 && !w.Closed() && errors.As(err, &netErr) && netErr.Timeout() {
+				_ = w.fireOnClose(websocket.CloseAbnormalClosure, pongTimeoutCloseReason)
+				return
+			}
 			// 非優雅斷線（TCP reset、切後台、關分頁…）ReadMessage 直接回錯，
 			// 不會有 close frame。OnClose 交由 defer w.close() 的 fallback 觸發。
 			return
 		}
+		// 收到真實訊息同樣是存活證明，不該因為剛好沒回 pong 就被判定斷線。
+		w.renewReadDeadline()
 		if err = w.instance.OnMessage(w, string(msg)); err != nil {
 			w.instance.OnError(w, err)
 			_ = w.WriteControl(websocket.CloseMessage,

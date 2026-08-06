@@ -16,13 +16,26 @@ type stubEndpoint struct {
 	onCloseCode  int32
 	onPingCount  int32
 	onPongCount  int32
+
+	mu           sync.Mutex
+	closeMessage string
 }
 
 func (s *stubEndpoint) OnOpen(*WSConn) error { return nil }
-func (s *stubEndpoint) OnClose(code int, _ string) error {
+func (s *stubEndpoint) OnClose(code int, message string) error {
 	atomic.AddInt32(&s.onCloseCount, 1)
 	atomic.StoreInt32(&s.onCloseCode, int32(code))
+	s.mu.Lock()
+	s.closeMessage = message
+	s.mu.Unlock()
 	return nil
+}
+
+// lastCloseMessage 回傳最後一次 OnClose 收到的 message（加鎖，供 -race 下讀取）。
+func (s *stubEndpoint) lastCloseMessage() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeMessage
 }
 func (s *stubEndpoint) OnMessage(*WSConn, string) error { return nil }
 func (s *stubEndpoint) OnError(*WSConn, error)          {}

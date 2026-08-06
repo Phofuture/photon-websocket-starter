@@ -12,13 +12,14 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-// newListeningTestConn 起一個與正式路徑一致的 server：
-// 用 configureConnHandlers 安裝 handler，再跑 startListen 讓讀取迴圈真的運轉。
+// newListeningTestConn 起一個 server 並跑完整的 serveConn——與正式路徑同一段程式碼，
+// 包含 handler 安裝、OnOpen、ping goroutine 與讀取迴圈。
 //
-// 這是與 newTestConn 的關鍵差異——控制訊息的 handler 只會在 ReadMessage 內被呼叫，
-// 沒有讀取迴圈就永遠測不到 ping/pong 行為。
+// 這是與 newTestConn 的關鍵差異：控制訊息的 handler 只會在 ReadMessage 內被呼叫，
+// 沒有讀取迴圈就永遠測不到 ping/pong 行為；而 deadline 何時上膛取決於 OnOpen 與
+// startListen 的先後，沒跑完整順序也測不出來。
 //
-// 回傳的 listenReturned 會在 startListen 返回時關閉，讓測試能區分
+// 回傳的 listenReturned 會在 serveConn 返回時關閉，讓測試能區分
 // 「連線被標記為關閉」與「讀取迴圈真的結束了」——兩者並不等價。
 func newListeningTestConn(t *testing.T, instance SocketEndpoint) (*WSConn, *fws.Conn, <-chan struct{}, func()) {
 	t.Helper()
@@ -29,9 +30,8 @@ func newListeningTestConn(t *testing.T, instance SocketEndpoint) (*WSConn, *fws.
 
 	app.Get("/ws", contribws.New(func(c *contribws.Conn) {
 		conn := newWSConn(c, context.Background(), "test", instance)
-		configureConnHandlers(c, conn, instance)
 		connCh <- conn
-		conn.startListen()
+		serveConn(c, conn, instance)
 		close(listenReturned)
 	}))
 
@@ -64,6 +64,15 @@ func newListeningTestConn(t *testing.T, instance SocketEndpoint) (*WSConn, *fws.
 
 	cleanup := func() {
 		_ = client.Close()
+		// 一定要等 serveConn 真的返回。handler goroutine 會讀 package-level 的
+		// config（newWSConn、startPingPong），而 withPongTimeout 的 t.Cleanup
+		// 稍後會重設它；不建立 happens-before 就是 data race——而且因為 t.Cleanup
+		// 在下一個測試開始前才跑，症狀會表現成「單獨跑沒事、整套跑才炸」。
+		select {
+		case <-listenReturned:
+		case <-time.After(5 * time.Second):
+			t.Error("cleanup: serveConn 未在時限內返回")
+		}
 		_ = app.Shutdown()
 	}
 	return w, client, listenReturned, cleanup

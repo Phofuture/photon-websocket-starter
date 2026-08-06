@@ -53,6 +53,8 @@ func Shutdown(ctx context.Context) error {
 }
 
 func Start(ctx context.Context) error {
+	validateHeartbeatConfig()
+
 	path := config.Websocket.BasePath
 	if config.Websocket.ContextPath != "" {
 		path = path + config.Websocket.ContextPath
@@ -77,20 +79,11 @@ func getEndpointHandler(endpointAndHandlers EndpointAndHandlers) fiber.Handler {
 
 		instance := shallowCopy(endpointAndHandlers.endpoint)
 		conn := newWSConn(c, context.Background(), generateId(c), instance)
-		configureConnHandlers(c, conn, instance)
 
 		wsConnections.Store(conn.Id(), conn)
 		defer wsConnections.Delete(conn.Id())
 
-		if err := conn.onOpen(); err != nil {
-			return
-		}
-
-		// ping goroutine 的生命週期綁在 conn.done 上，由 close() 統一收掉，不需另外 Stop。
-		startPingPong(conn)
-
-		conn.startListen()
-
+		serveConn(c, conn, instance)
 	})
 }
 
@@ -116,26 +109,93 @@ func configureConnHandlers(c *websocket.Conn, conn *WSConn, instance SocketEndpo
 				return err
 			}
 		}
-		return instance.OnPing(appData)
+		// 收到對端主動送來的 ping 同樣是存活證明——有些 client 是自己 ping server，
+		// 而不是回應 server 的 ping。續期一樣放在 hook 之後。
+		err := instance.OnPing(appData)
+		conn.renewReadDeadline()
+		return err
 	})
 
-	c.SetPongHandler(instance.OnPong)
+	// 收到 pong 是對端仍在的證明，續期 read deadline。
+	//
+	// 續期同樣放在 hook 之後（理由見 startListen）：這個 handler 是從 ReadMessage
+	// 內部被呼叫的，回來之後 ReadMessage 會沿用同一個 deadline 繼續等，所以先續期
+	// 再跑一個慢的 OnPong，等於把 server 的處理時間算成 client 靜默。
+	c.SetPongHandler(func(appData string) error {
+		err := instance.OnPong(appData)
+		conn.renewReadDeadline()
+		return err
+	})
+
+	// 初始 read deadline 不在這裡設——它由 startListen 在進入讀取迴圈前上膛。
+	// 詳見 startListen 的說明。
+}
+
+// serveConn 是每條連線的協定生命週期，getEndpointHandler 與測試 harness 共用同一份。
+//
+// 共用而不是各寫各的：這段順序有約束（OnOpen 失敗就不該啟動 ping goroutine，
+// 否則得馬上再收掉；startListen 會阻塞所以必須最後），而 harness 過去是自己拼的、
+// 還漏掉 onOpen 與 startPingPong——結果是任何牽涉這兩步的問題都測不出來，
+// 「read deadline 過早上膛」就是這樣躲過既有四個 pong-timeout 測試的。
+//
+// 注意 deadline 的上膛不在這裡，而是在 startListen 開頭：那個約束由它自己守，
+// 不依賴這裡的行序（理由見 startListen）。
+//
+// 連線表的登記/清除刻意留在 getEndpointHandler——那是 registry 記帳，不屬於單一
+// 連線的協定生命週期，測試也不該碰到全域 map。
+func serveConn(c *websocket.Conn, conn *WSConn, instance SocketEndpoint) {
+	configureConnHandlers(c, conn, instance)
+
+	if err := conn.onOpen(); err != nil {
+		return
+	}
+
+	// ping goroutine 的生命週期綁在 conn.done 上，由 close() 統一收掉，不需另外 Stop。
+	startPingPong(conn)
+
+	conn.startListen()
 }
 
 func generateId(c *websocket.Conn) string {
-	uuid := uuid.New()
+	uid := uuid.New()
 	headers, _ := c.Locals("headers").(map[string][]string)
 	ip := c.RemoteAddr().String()
 	timestamp := time.Now().UnixNano()
-	key := fmt.Sprintf("%s%s%d%v", uuid.String(), ip, timestamp, headers)
+	key := fmt.Sprintf("%s%s%d%v", uid.String(), ip, timestamp, headers)
 	sum256 := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum256[:])
+}
+
+// validateHeartbeatConfig 在 pong 逾時門檻不大於 ping 間隔時直接 panic。
+//
+// 這種組合會在對端來得及回 pong 之前就判定為靜默，把健康連線全數砍掉。它是設定
+// 錯誤而非執行期故障，而且症狀是「服務看起來正常，但所有連線持續被斷開」——
+// 上線後極難追查。與其讓它帶病啟動，不如在這裡就攔下來；這也與本 package 既有的
+// 慣例一致（RegisterSocketEndpoint 對重複路徑與非指標同樣是 panic）。
+//
+// 這裡只驗證不修正，避免悄悄改掉使用者寫下的值。
+func validateHeartbeatConfig() {
+	pongTimeout := config.Websocket.PongTimeoutSecond
+	if pongTimeout <= 0 {
+		return // 停用，沒什麼好檢查的
+	}
+	pingInterval := config.Websocket.PingIntervalSecond
+	if pingInterval <= 0 {
+		pingInterval = defaultPingIntervalSecond
+	}
+	if pongTimeout <= pingInterval {
+		panic(fmt.Sprintf(
+			"websocket: pong-timeout-second (%d) must be larger than ping-interval-second (%d), "+
+				"otherwise healthy connections are dropped before the peer can reply; "+
+				"suggested value is %d",
+			pongTimeout, pingInterval, pingInterval*2+15))
+	}
 }
 
 func startPingPong(wsConn *WSConn) {
 	duration := config.Websocket.PingIntervalSecond
 	if duration <= 0 {
-		duration = 30
+		duration = defaultPingIntervalSecond
 	}
 	ticker := time.NewTicker(time.Second * time.Duration(duration))
 	future.RunAsync(func() error {

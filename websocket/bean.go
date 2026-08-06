@@ -60,7 +60,7 @@ func (w *WSConn) onOpen() error {
 		w.instance.OnError(w, err)
 		_ = w.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseUnsupportedData, err.Error()),
-			time.Now().Add(3*time.Second))
+			time.Now().Add(writeWait))
 		_ = w.fireOnClose(websocket.CloseUnsupportedData, err.Error())
 		w.close()
 		return err
@@ -83,7 +83,7 @@ func (w *WSConn) startListen() {
 			w.instance.OnError(w, err)
 			_ = w.WriteControl(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseUnsupportedData, err.Error()),
-				time.Now().Add(3*time.Second))
+				time.Now().Add(writeWait))
 			_ = w.fireOnClose(websocket.CloseUnsupportedData, err.Error())
 			return
 		}
@@ -125,12 +125,12 @@ func (w *WSConn) Interrupt(err error) {
 		w.instance.OnError(w, err)
 		_ = w.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, err.Error()),
-			time.Now().Add(3*time.Second))
+			time.Now().Add(writeWait))
 		return
 	}
 	_ = w.WriteControl(websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-		time.Now().Add(3*time.Second))
+		time.Now().Add(writeWait))
 }
 
 func (w *WSConn) WriteControl(messageType int, message []byte, deadline time.Time) error {

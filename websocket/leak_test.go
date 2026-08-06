@@ -10,10 +10,12 @@ import (
 	contribws "github.com/gofiber/contrib/websocket"
 )
 
-// stubEndpoint 是最小的 SocketEndpoint 實作，記錄 OnClose 被呼叫的次數與 code。
+// stubEndpoint 是最小的 SocketEndpoint 實作，記錄各 hook 被呼叫的次數與參數。
 type stubEndpoint struct {
 	onCloseCount int32
 	onCloseCode  int32
+	onPingCount  int32
+	onPongCount  int32
 }
 
 func (s *stubEndpoint) OnOpen(*WSConn) error { return nil }
@@ -24,8 +26,8 @@ func (s *stubEndpoint) OnClose(code int, _ string) error {
 }
 func (s *stubEndpoint) OnMessage(*WSConn, string) error { return nil }
 func (s *stubEndpoint) OnError(*WSConn, error)          {}
-func (s *stubEndpoint) OnPing(string) error             { return nil }
-func (s *stubEndpoint) OnPong(string) error             { return nil }
+func (s *stubEndpoint) OnPing(string) error             { atomic.AddInt32(&s.onPingCount, 1); return nil }
+func (s *stubEndpoint) OnPong(string) error             { atomic.AddInt32(&s.onPongCount, 1); return nil }
 func (s *stubEndpoint) GetEndpointPath() string         { return "/stub" }
 
 // eventually 每 10ms 輪詢 cond，直到成立或逾時。

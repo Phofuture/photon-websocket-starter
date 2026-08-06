@@ -17,17 +17,22 @@ import (
 //
 // 這是與 newTestConn 的關鍵差異——控制訊息的 handler 只會在 ReadMessage 內被呼叫，
 // 沒有讀取迴圈就永遠測不到 ping/pong 行為。
-func newListeningTestConn(t *testing.T, instance SocketEndpoint) (*WSConn, *fws.Conn, func()) {
+//
+// 回傳的 listenReturned 會在 startListen 返回時關閉，讓測試能區分
+// 「連線被標記為關閉」與「讀取迴圈真的結束了」——兩者並不等價。
+func newListeningTestConn(t *testing.T, instance SocketEndpoint) (*WSConn, *fws.Conn, <-chan struct{}, func()) {
 	t.Helper()
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
 	connCh := make(chan *WSConn, 1)
+	listenReturned := make(chan struct{})
 
 	app.Get("/ws", contribws.New(func(c *contribws.Conn) {
 		conn := newWSConn(c, context.Background(), "test", instance)
 		configureConnHandlers(c, conn, instance)
 		connCh <- conn
 		conn.startListen()
+		close(listenReturned)
 	}))
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -61,7 +66,7 @@ func newListeningTestConn(t *testing.T, instance SocketEndpoint) (*WSConn, *fws.
 		_ = client.Close()
 		_ = app.Shutdown()
 	}
-	return w, client, cleanup
+	return w, client, listenReturned, cleanup
 }
 
 // TestPingWriteFailureClosesConn 驗證修正 A：ping 寫入失敗時連線會被拆掉，
@@ -102,7 +107,7 @@ func TestPingWriteFailureClosesConn(t *testing.T) {
 // 且上層的 OnPing hook 不會因此被跳過。
 func TestPingHandlerRepliesPong(t *testing.T) {
 	stub := &stubEndpoint{}
-	_, client, cleanup := newListeningTestConn(t, stub)
+	_, client, _, cleanup := newListeningTestConn(t, stub)
 	defer cleanup()
 
 	pongCh := make(chan string, 1)

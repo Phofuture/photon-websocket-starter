@@ -98,6 +98,20 @@ func (w *WSConn) close() {
 	}
 	w.isClosed = true
 	close(w.done) // 通知 ping goroutine 等背景工作退出
+
+	// 強制解開阻塞中的 ReadMessage。
+	//
+	// 底下的 w.conn.Close() 看似足夠，實際上不是：fiber 的 websocket 跑在 fasthttp
+	// hijack 之上，真正的 net.Conn 是 *fasthttp.hijackConn，而它的 Close() 在
+	// KeepHijackedConns 為 false（預設）時直接回 nil 什麼都不做——socket 沒被關，
+	// 阻塞中的 ReadMessage 也就不會醒來。結果是 startListen 不返回、handler 不結束、
+	// wsConnections 的 defer 清理永遠不執行，留下一條已標記關閉卻仍佔著資源的連線。
+	//
+	// SetReadDeadline 不在 hijackConn 的覆寫範圍內（它只覆寫 Read / Close /
+	// UnsafeConn），會直通真正的 net.Conn，所以設一個已過期的 deadline 能可靠地
+	// 讓讀取立刻以 timeout 返回。
+	_ = w.conn.SetReadDeadline(time.Now())
+
 	err := w.conn.Close()
 	w.writeMu.Unlock()
 

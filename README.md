@@ -42,12 +42,16 @@ websocket:
 
 發 ping **不等於**偵測斷線。`WriteControl` 只要 frame 塞得進 kernel send buffer 就回 `nil`，所以對端消失後它還是會連續好幾分鐘回報成功。真正把連線清掉的是 kernel 放棄 socket，那是十幾分鐘的量級——而在 socket 仍健康的情況下（例如對端行程還在但已經不回應）則永遠不會發生。
 
-`pong-timeout-second` 補上驗收端：連線上超過這段時間沒有收到**任何**東西就判定斷線。以下都算存活證明，都會重置計時：
+`pong-timeout-second` 補上驗收端：超過這段時間沒有收到下列任何一種存活證明，就判定斷線。兩者都會重置計時：
 
 - 收到 pong
 - 收到任何真實訊息（對端還在送資料就是活著，不必剛好回 pong）
 
 逾時後 `OnClose` 會收到 `closeType` = `CloseAbnormalClosure`、`message` = `"pong timeout"`，可據此與一般斷線區分。
+
+**計時只涵蓋「等待對端」的時間，不含你的 handler 執行時間。** 續期發生在 `OnMessage` / `OnPong` 返回之後，所以一個很慢的 handler 不會被算成 client 靜默。
+
+但要注意：handler 執行期間 server 不會讀取 socket，該期間抵達的 pong 要等 handler 返回後才會被處理。因此慢的 handler 會讓**偵測變慢**（不會誤斷）。若 `OnMessage` 內有長時間的 DB / API 呼叫，仍建議丟到背景 goroutine，避免整條連線的讀取被卡住。
 
 **預設停用（0），啟用前請先確認你的 client 會回 pong。** 瀏覽器與符合規範的 WS client 會在協定層自動回應，但若你的 client 不會，開啟後所有健康連線都會被砍掉。
 

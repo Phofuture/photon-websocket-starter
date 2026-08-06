@@ -125,8 +125,6 @@ func (w *WSConn) startListen() {
 			// 不會有 close frame。OnClose 交由 defer w.close() 的 fallback 觸發。
 			return
 		}
-		// 收到真實訊息同樣是存活證明，不該因為剛好沒回 pong 就被判定斷線。
-		w.renewReadDeadline()
 		if err = w.instance.OnMessage(w, string(msg)); err != nil {
 			w.instance.OnError(w, err)
 			_ = w.WriteControl(websocket.CloseMessage,
@@ -135,6 +133,16 @@ func (w *WSConn) startListen() {
 			_ = w.fireOnClose(websocket.CloseUnsupportedData, err.Error())
 			return
 		}
+		// 收到真實訊息同樣是存活證明，不該因為剛好沒回 pong 就被判定斷線。
+		//
+		// 續期刻意放在 OnMessage 之後：deadline 量的是「我等 client 等了多久」，
+		// 而 OnMessage 執行期間沒有任何人在讀 socket——那段時間是 server 自己在忙，
+		// 不是 client 靜默。若先續期再處理，一個比 pong-timeout-second 還慢的
+		// OnMessage 會讓下一次 ReadMessage 一進去就過期，並被誤標成對端沒回應。
+		//
+		// （這也代表 OnMessage 期間收到的 pong 不會被處理、不會續期——因為
+		// pong handler 是從 ReadMessage 內部呼叫的。所以計時只能從恢復讀取起算。）
+		w.renewReadDeadline()
 	}
 }
 

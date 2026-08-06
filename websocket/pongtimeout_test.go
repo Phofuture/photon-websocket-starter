@@ -101,6 +101,58 @@ func TestPongTimeout_DeadlineStartsAfterOnOpen(t *testing.T) {
 	}
 }
 
+// slowMessageEndpoint 的 OnMessage 會刻意耗時，模擬 DB / 外部 API 呼叫。
+type slowMessageEndpoint struct {
+	stubEndpoint
+	messageDelay time.Duration
+	messageCount int32
+}
+
+func (s *slowMessageEndpoint) OnMessage(*WSConn, string) error {
+	atomic.AddInt32(&s.messageCount, 1)
+	time.Sleep(s.messageDelay)
+	return nil
+}
+
+// TestPongTimeout_OnMessageDurationNotCharged 驗證 OnMessage 的執行時間不會被
+// 算成「client 靜默」。
+//
+// OnMessage 期間沒有任何人在讀 socket，連 pong 都不會被處理（pong handler 是從
+// ReadMessage 內部呼叫的）。若 deadline 在 OnMessage 之前就續期，一個比
+// pong-timeout-second 還慢的 handler 會讓下一次 ReadMessage 一進去就過期，
+// 健康的連線被誤判為對端沒回應。
+func TestPongTimeout_OnMessageDurationNotCharged(t *testing.T) {
+	withPongTimeout(t, 2, 1)
+
+	ep := &slowMessageEndpoint{messageDelay: 2500 * time.Millisecond} // 大於逾時門檻
+	_, client, listenReturned, cleanup := newListeningTestConn(t, ep)
+	defer cleanup()
+
+	go func() {
+		for {
+			if _, _, err := client.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	if err := client.WriteMessage(fws.TextMessage, []byte("slow")); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+
+	// 續期若發生在 OnMessage 之前，deadline 會在約 2.1s 到期；
+	// 正確行為下要等 OnMessage 在 2.6s 結束後才起算。
+	select {
+	case <-listenReturned:
+		t.Fatal("OnMessage 的執行時間被算成 client 靜默，健康連線遭誤斷")
+	case <-time.After(4 * time.Second):
+	}
+
+	if got := atomic.LoadInt32(&ep.messageCount); got != 1 {
+		t.Fatalf("OnMessage 被呼叫 %d 次，預期 1 次（測試前提不成立）", got)
+	}
+}
+
 // TestPongTimeout_ClosesSilentConnection 驗證啟用後，完全靜默的對端會在逾時內被斷開，
 // 且 OnClose 帶著可辨識的 reason。
 func TestPongTimeout_ClosesSilentConnection(t *testing.T) {

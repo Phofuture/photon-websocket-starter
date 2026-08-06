@@ -113,9 +113,14 @@ func configureConnHandlers(c *websocket.Conn, conn *WSConn, instance SocketEndpo
 	})
 
 	// 收到 pong 是對端仍在的證明，續期 read deadline。
+	//
+	// 續期同樣放在 hook 之後（理由見 startListen）：這個 handler 是從 ReadMessage
+	// 內部被呼叫的，回來之後 ReadMessage 會沿用同一個 deadline 繼續等，所以先續期
+	// 再跑一個慢的 OnPong，等於把 server 的處理時間算成 client 靜默。
 	c.SetPongHandler(func(appData string) error {
+		err := instance.OnPong(appData)
 		conn.renewReadDeadline()
-		return instance.OnPong(appData)
+		return err
 	})
 
 	// 初始 read deadline 不在這裡設——它由 startListen 在進入讀取迴圈前上膛。

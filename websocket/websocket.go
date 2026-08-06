@@ -109,7 +109,11 @@ func configureConnHandlers(c *websocket.Conn, conn *WSConn, instance SocketEndpo
 				return err
 			}
 		}
-		return instance.OnPing(appData)
+		// 收到對端主動送來的 ping 同樣是存活證明——有些 client 是自己 ping server，
+		// 而不是回應 server 的 ping。續期一樣放在 hook 之後。
+		err := instance.OnPing(appData)
+		conn.renewReadDeadline()
+		return err
 	})
 
 	// 收到 pong 是對端仍在的證明，續期 read deadline。

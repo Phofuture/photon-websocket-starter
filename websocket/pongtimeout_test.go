@@ -101,6 +101,45 @@ func TestPongTimeout_DeadlineStartsAfterOnOpen(t *testing.T) {
 	}
 }
 
+// TestPongTimeout_ClientPingRenews 驗證對端主動送來的 ping 也算存活證明。
+//
+// 有些 client 是自己定期 ping server，而不是回應 server 的 ping。這種 client
+// 流量正常卻從不回 pong，若 ping 不續期就會被誤判為靜默而斷線。
+func TestPongTimeout_ClientPingRenews(t *testing.T) {
+	withPongTimeout(t, 1, 30) // ping 間隔設大，確保續期只可能來自 client 的 ping
+
+	stub := &stubEndpoint{}
+	_, client, listenReturned, cleanup := newListeningTestConn(t, stub)
+	defer cleanup()
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if err := client.WriteControl(fws.PingMessage, []byte{}, time.Now().Add(time.Second)); err != nil {
+					return
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-listenReturned:
+		t.Fatal("client 持續送 ping 卻仍被判定為靜默逾時")
+	case <-time.After(2500 * time.Millisecond): // 逾時門檻的 2.5 倍
+	}
+
+	if got := atomic.LoadInt32(&stub.onPingCount); got == 0 {
+		t.Fatal("測試前提不成立：server 整段期間都沒收到 client 的 ping")
+	}
+}
+
 // slowMessageEndpoint 的 OnMessage 會刻意耗時，模擬 DB / 外部 API 呼叫。
 type slowMessageEndpoint struct {
 	stubEndpoint

@@ -42,10 +42,11 @@ websocket:
 
 發 ping **不等於**偵測斷線。`WriteControl` 只要 frame 塞得進 kernel send buffer 就回 `nil`，所以對端消失後它還是會連續好幾分鐘回報成功。真正把連線清掉的是 kernel 放棄 socket，那是十幾分鐘的量級——而在 socket 仍健康的情況下（例如對端行程還在但已經不回應）則永遠不會發生。
 
-`pong-timeout-second` 補上驗收端：超過這段時間沒有收到下列任何一種存活證明，就判定斷線。兩者都會重置計時：
+`pong-timeout-second` 補上驗收端：超過這段時間沒有從對端收到任何東西，就判定斷線。以下都算存活證明，都會重置計時：
 
 - 收到 pong
 - 收到任何真實訊息（對端還在送資料就是活著，不必剛好回 pong）
+- 收到對端主動送來的 ping（有些 client 是自己 ping server，而不是回應）
 
 逾時後 `OnClose` 會收到 `closeType` = `CloseAbnormalClosure`、`message` = `"pong timeout"`，可據此與一般斷線區分。
 

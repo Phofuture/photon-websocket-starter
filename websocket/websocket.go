@@ -79,20 +79,11 @@ func getEndpointHandler(endpointAndHandlers EndpointAndHandlers) fiber.Handler {
 
 		instance := shallowCopy(endpointAndHandlers.endpoint)
 		conn := newWSConn(c, context.Background(), generateId(c), instance)
-		configureConnHandlers(c, conn, instance)
 
 		wsConnections.Store(conn.Id(), conn)
 		defer wsConnections.Delete(conn.Id())
 
-		if err := conn.onOpen(); err != nil {
-			return
-		}
-
-		// ping goroutine 的生命週期綁在 conn.done 上，由 close() 統一收掉，不需另外 Stop。
-		startPingPong(conn)
-
-		conn.startListen()
-
+		serveConn(c, conn, instance)
 	})
 }
 
@@ -127,16 +118,41 @@ func configureConnHandlers(c *websocket.Conn, conn *WSConn, instance SocketEndpo
 		return instance.OnPong(appData)
 	})
 
-	// 啟用 pong-timeout-second 時，先設下初始 deadline；停用時是 no-op。
-	conn.renewReadDeadline()
+	// 初始 read deadline 不在這裡設——它由 startListen 在進入讀取迴圈前上膛。
+	// 詳見 startListen 的說明。
+}
+
+// serveConn 是每條連線的協定生命週期，getEndpointHandler 與測試 harness 共用同一份。
+//
+// 共用而不是各寫各的：這段順序有約束（OnOpen 失敗就不該啟動 ping goroutine，
+// 否則得馬上再收掉；startListen 會阻塞所以必須最後），而 harness 過去是自己拼的、
+// 還漏掉 onOpen 與 startPingPong——結果是任何牽涉這兩步的問題都測不出來，
+// 「read deadline 過早上膛」就是這樣躲過既有四個 pong-timeout 測試的。
+//
+// 注意 deadline 的上膛不在這裡，而是在 startListen 開頭：那個約束由它自己守，
+// 不依賴這裡的行序（理由見 startListen）。
+//
+// 連線表的登記/清除刻意留在 getEndpointHandler——那是 registry 記帳，不屬於單一
+// 連線的協定生命週期，測試也不該碰到全域 map。
+func serveConn(c *websocket.Conn, conn *WSConn, instance SocketEndpoint) {
+	configureConnHandlers(c, conn, instance)
+
+	if err := conn.onOpen(); err != nil {
+		return
+	}
+
+	// ping goroutine 的生命週期綁在 conn.done 上，由 close() 統一收掉，不需另外 Stop。
+	startPingPong(conn)
+
+	conn.startListen()
 }
 
 func generateId(c *websocket.Conn) string {
-	uuid := uuid.New()
+	uid := uuid.New()
 	headers, _ := c.Locals("headers").(map[string][]string)
 	ip := c.RemoteAddr().String()
 	timestamp := time.Now().UnixNano()
-	key := fmt.Sprintf("%s%s%d%v", uuid.String(), ip, timestamp, headers)
+	key := fmt.Sprintf("%s%s%d%v", uid.String(), ip, timestamp, headers)
 	sum256 := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum256[:])
 }

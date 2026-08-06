@@ -55,6 +55,52 @@ func TestValidateHeartbeatConfig(t *testing.T) {
 	}
 }
 
+// slowOpenEndpoint 的 OnOpen 會刻意耗時，模擬 DB 查詢或認證呼叫。
+type slowOpenEndpoint struct {
+	stubEndpoint
+	openDelay time.Duration
+}
+
+func (s *slowOpenEndpoint) OnOpen(*WSConn) error {
+	time.Sleep(s.openDelay)
+	return nil
+}
+
+// TestPongTimeout_DeadlineStartsAfterOnOpen 驗證 read deadline 是在讀取迴圈開始時
+// 才上膛，而不是連線建立當下。
+//
+// 安全邊際只有 pong-timeout-second 減 ping-interval-second（這裡是 1 秒）。
+// 若 deadline 提早在 OnOpen 之前起算，OnOpen 的耗時就會把邊際吃光，第一個 ping
+// 還沒送出 deadline 就到期，健康連線一踏進 ReadMessage 就被判定為 pong timeout。
+func TestPongTimeout_DeadlineStartsAfterOnOpen(t *testing.T) {
+	withPongTimeout(t, 2, 1) // 邊際 = 1 秒
+
+	ep := &slowOpenEndpoint{openDelay: 1500 * time.Millisecond} // 大於邊際
+	_, client, listenReturned, cleanup := newListeningTestConn(t, ep)
+	defer cleanup()
+
+	// client 持續讀取，底層才會自動回 pong。
+	go func() {
+		for {
+			if _, _, err := client.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	// deadline 若從連線建立起算，會在 2.0s 到期（第一個 ping 要到 2.5s 才送出）。
+	// 正確行為下 deadline 從 1.5s 起算、3.5s 到期，而 2.5s 的 pong 會先續期。
+	select {
+	case <-listenReturned:
+		t.Fatal("OnOpen 的耗時把安全邊際吃掉了：健康連線在讀取一開始就被判定為 pong timeout")
+	case <-time.After(3200 * time.Millisecond):
+	}
+
+	if got := atomic.LoadInt32(&ep.onPongCount); got == 0 {
+		t.Fatal("測試前提不成立：整段期間都沒收到 pong")
+	}
+}
+
 // TestPongTimeout_ClosesSilentConnection 驗證啟用後，完全靜默的對端會在逾時內被斷開，
 // 且 OnClose 帶著可辨識的 reason。
 func TestPongTimeout_ClosesSilentConnection(t *testing.T) {
@@ -138,10 +184,10 @@ func TestPongTimeout_PongRenews(t *testing.T) {
 	withPongTimeout(t, 2, 1)
 
 	stub := &stubEndpoint{}
-	w, client, listenReturned, cleanup := newListeningTestConn(t, stub)
+	_, client, listenReturned, cleanup := newListeningTestConn(t, stub)
 	defer cleanup()
 
-	// client 必須持續讀取，底層才會自動回 pong。
+	// client 必須持續讀取，底層才會自動回 pong。ping goroutine 由 serveConn 啟動。
 	go func() {
 		for {
 			if _, _, err := client.ReadMessage(); err != nil {
@@ -149,7 +195,6 @@ func TestPongTimeout_PongRenews(t *testing.T) {
 			}
 		}
 	}()
-	startPingPong(w)
 
 	select {
 	case <-listenReturned:

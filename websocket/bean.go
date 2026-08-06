@@ -97,6 +97,14 @@ func (w *WSConn) startListen() {
 	// defer close()：不論優雅或非優雅斷線，最終都會走到 close()，
 	// 由 close() 統一觸發 OnClose fallback 並收掉 ping goroutine。
 	defer w.close()
+
+	// 初始 read deadline 在這裡上膛，而不是在 handler 安裝時。
+	// deadline 管的是 ReadMessage，而它的安全邊際只有 pong-timeout-second 減
+	// ping-interval-second（validateHeartbeatConfig 只保證前者較大，差距可以小到
+	// 1 秒）。若在連線建立當下就開始計時，OnOpen 花掉的時間會直接從邊際裡扣——
+	// 一次 DB 查詢就足以讓健康連線在踏進讀取迴圈的瞬間被判定為 pong timeout。
+	// 綁在讀取迴圈開始的那一刻，這個順序就不可能被呼叫端寫錯。
+	w.renewReadDeadline()
 	for {
 		_, msg, err := w.conn.ReadMessage()
 		if err != nil {
